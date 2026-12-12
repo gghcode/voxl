@@ -26,34 +26,41 @@ pub struct Band {
     pub y1: u32,
 }
 
-/// A retained ScreenCaptureKit frame, read-locked while it is the current one.
-struct Frame {
-    pb: CVPixelBufferRef,
-    locked: bool,
+/// One retain on an immutable ScreenCaptureKit surface. The encoder may outlive
+/// the capture that supplied it, including across a display change.
+pub(crate) struct Frame {
+    pub(super) pb: CVPixelBufferRef,
 }
+// A retained buffer may be handed to another thread. CPU reads take a scoped lock.
 unsafe impl Send for Frame {}
 
 impl Frame {
-    fn retain(pb: CVPixelBufferRef) -> Self {
+    /// SAFETY: pb must be a live pixel buffer during the retain.
+    pub(super) unsafe fn retain(pb: CVPixelBufferRef) -> Self {
         unsafe { CVPixelBufferRetain(pb) };
-        Frame { pb, locked: false }
+        Frame { pb }
     }
-    fn lock(&mut self) {
-        if !self.locked {
-            unsafe { CVPixelBufferLockBaseAddress(self.pb, kCVPixelBufferLock_ReadOnly) };
-            self.locked = true;
+
+    fn read(&self) -> Result<ReadLock<'_>, String> {
+        let status = unsafe { CVPixelBufferLockBaseAddress(self.pb, kCVPixelBufferLock_ReadOnly) };
+        if status != 0 {
+            return Err(format!("couldn't lock captured pixels ({status})"));
         }
+        Ok(ReadLock(self))
+    }
+}
+
+struct ReadLock<'a>(&'a Frame);
+
+impl Drop for ReadLock<'_> {
+    fn drop(&mut self) {
+        unsafe { CVPixelBufferUnlockBaseAddress(self.0.pb, kCVPixelBufferLock_ReadOnly) };
     }
 }
 
 impl Drop for Frame {
     fn drop(&mut self) {
-        unsafe {
-            if self.locked {
-                CVPixelBufferUnlockBaseAddress(self.pb, kCVPixelBufferLock_ReadOnly);
-            }
-            CVPixelBufferRelease(self.pb);
-        }
+        unsafe { CVPixelBufferRelease(self.pb) };
     }
 }
 
@@ -71,6 +78,8 @@ pub struct Capturer {
     geometry: Geometry,
     incoming: Arc<Mutex<Incoming>>,
     wake_r: OwnedFd,
+    /// Enabled only after the full-display hardware encoder opened successfully.
+    pub direct: bool,
     /// The frame conversions read from.
     current: Option<Frame>,
     /// Newest frame, adopted at the next grab.
@@ -200,6 +209,7 @@ impl Capturer {
             geometry,
             incoming,
             wake_r,
+            direct: false,
             current: None,
             next: None,
             damaged: true,
@@ -301,16 +311,26 @@ impl Capturer {
     /// Make the newest frame the current one. Every ScreenCaptureKit frame is a whole
     /// screen, so the band doesn't matter.
     pub fn grab(&mut self, _band: Band) -> Result<(), String> {
-        if let Some(mut f) = self.next.take() {
-            f.lock();
+        if let Some(f) = self.next.take() {
             self.current = Some(f);
         }
         Ok(())
     }
 
+    /// Keep the latest frame available for keyframes and paint-overs on a still screen.
+    pub fn native_frame(&self) -> Option<Frame> {
+        self.current
+            .as_ref()
+            .map(|f| unsafe { Frame::retain(f.pb) })
+    }
+
     /// Convert rows [y0, y1) of the current frame into `dst`.
     pub fn convert(&self, dst: &mut crate::convert::I420, y0: usize, y1: usize, threads: usize) {
         let Some(f) = &self.current else {
+            return;
+        };
+        let Ok(_lock) = f.read() else {
+            log::warn!("couldn't read captured pixels");
             return;
         };
         unsafe {
@@ -345,6 +365,7 @@ impl Capturer {
         let Some(f) = &self.current else {
             return Ok(out);
         };
+        let _lock = f.read()?;
         unsafe {
             let pb = f.pb;
             if CVPixelBufferGetWidth(pb) != w || CVPixelBufferGetHeight(pb) != h {

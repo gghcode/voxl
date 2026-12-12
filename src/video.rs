@@ -1,4 +1,4 @@
-//! Video pipeline: damage-driven capture -> I420 -> x264 -> clients, with ack-based flow control.
+//! Damage-driven capture and encoding with ack-based flow control.
 
 use crate::capture::{Band, Capturer};
 use crate::convert::I420;
@@ -33,8 +33,27 @@ pub struct VideoConfig {
     pub hardware: bool,
 }
 
+/// Two bounded slots, each holding either reusable planes or a retained display
+/// surface. Never keep a ScreenCaptureKit surface in the idle buffer pool.
+enum Picture {
+    Planar(I420),
+    #[cfg(target_os = "macos")]
+    Native(Option<crate::capture::Frame>),
+}
+
+impl Picture {
+    fn recycle(mut self: Box<Self>, idx: usize, ret: &mpsc::Sender<(usize, Box<Self>)>) {
+        match &mut *self {
+            Self::Planar(_) => {}
+            #[cfg(target_os = "macos")]
+            Self::Native(frame) => *frame = None,
+        }
+        let _ = ret.send((idx, self));
+    }
+}
+
 struct Job {
-    buf: Box<I420>,
+    buf: Box<Picture>,
     idx: usize,
     force_idr: bool,
     paintover: bool,
@@ -62,7 +81,7 @@ fn union(a: Option<Band>, b: Band) -> Band {
 struct Pipeline {
     cap: Capturer,
     job_tx: mpsc::SyncSender<Job>,
-    ret_rx: mpsc::Receiver<(usize, Box<I420>)>,
+    ret_rx: mpsc::Receiver<(usize, Box<Picture>)>,
     encode: std::thread::JoinHandle<()>,
 }
 
@@ -188,7 +207,7 @@ fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
     );
 
     let (job_tx, job_rx) = mpsc::sync_channel::<Job>(1);
-    let (ret_tx, ret_rx) = mpsc::channel::<(usize, Box<I420>)>();
+    let (ret_tx, ret_rx) = mpsc::channel::<(usize, Box<Picture>)>();
     let layout = stripe_layout(h, cfg.stripes);
     let mut stripes = Vec::new();
     for &(y, sh) in &layout {
@@ -224,6 +243,15 @@ fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
             applied_crf: -1.0,
         });
     }
+    #[cfg(target_os = "macos")]
+    let cap = {
+        let mut cap = cap;
+        cap.direct = stripes.len() == 1 && stripes[0].enc.is_hardware();
+        if cap.direct {
+            log::info!("passing ScreenCaptureKit NV12 frames directly to VideoToolbox");
+        }
+        cap
+    };
     *hub.stripes.lock() = layout;
     let hub2 = hub.clone();
     let (crf, po_crf) = (cfg.crf, cfg.paintover_crf);
@@ -535,13 +563,17 @@ fn capture_loop(
     cfg: VideoConfig,
     hub: Arc<Hub>,
     job_tx: mpsc::SyncSender<Job>,
-    ret_rx: mpsc::Receiver<(usize, Box<I420>)>,
+    ret_rx: mpsc::Receiver<(usize, Box<Picture>)>,
 ) -> Result<(), String> {
     let (w, h) = (cap.width as usize, cap.height as usize);
-    let mut pool: Vec<Option<Box<I420>>> = vec![
-        Some(Box::new(I420::new(w, h))),
-        Some(Box::new(I420::new(w, h))),
-    ];
+    let slot = || {
+        #[cfg(target_os = "macos")]
+        if cap.direct {
+            return Some(Box::new(Picture::Native(None)));
+        }
+        Some(Box::new(Picture::Planar(I420::new(w, h))))
+    };
+    let mut pool = [slot(), slot()];
     let mut pending: [Option<Band>; 2] = [Some(cap.full()), Some(cap.full())];
     let mut next_idx = 0usize;
     let interval = Duration::from_secs_f64(1.0 / cfg.fps as f64);
@@ -725,8 +757,22 @@ fn capture_loop(
             pending[1 - idx] = Some(union(pending[1 - idx], b));
         }
         pending[idx] = None;
-        if let Some(t) = todo {
-            cap.convert(&mut buf, t.y0 as usize, t.y1 as usize, cfg.convert_threads);
+        match &mut *buf {
+            Picture::Planar(planes) => {
+                if let Some(t) = todo {
+                    cap.convert(planes, t.y0 as usize, t.y1 as usize, cfg.convert_threads);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Picture::Native(frame) => {
+                *frame = cap.native_frame();
+                if frame.is_none() {
+                    // The first sample can arrive after the first viewer.
+                    pool[idx] = Some(buf);
+                    wait_any(&[cap.fd(), hub.waker.waitable()], 50);
+                    continue;
+                }
+            }
         }
         let t2 = Instant::now();
         hub.stats
@@ -849,7 +895,7 @@ impl<T> Copy for SendPtr<T> {}
 
 struct StripeJob {
     /// Valid until the worker replies: the encode loop waits for every stripe.
-    buf: SendPtr<I420>,
+    buf: SendPtr<Picture>,
     ts: i64,
     force_idr: bool,
     /// A paint-over or refinement pass (`crf` is the paint-over CRF).
@@ -857,7 +903,6 @@ struct StripeJob {
     crf: f32,
     cap: u32,
     mb_dirty: Option<Arc<Vec<u8>>>,
-    mb_cols: usize,
 }
 
 type StripeResult = (usize, Option<(bool, Vec<u8>)>);
@@ -1055,6 +1100,7 @@ fn stripe_worker(
         fit: CostFit::default(),
         predicted_ms: 0.0,
     };
+    let mb_cols = (s.cfg.width as usize).div_ceil(16);
     let mut motion = MotionQuality::default();
     while let Ok(job) = rx.recv() {
         let buf = unsafe { &*job.buf.0 };
@@ -1080,6 +1126,34 @@ fn stripe_worker(
                 s.applied_kbps = job.cap;
             }
         }
+        #[cfg(not(target_os = "macos"))]
+        let Picture::Planar(buf) = buf;
+        #[cfg(target_os = "macos")]
+        let buf = match buf {
+            Picture::Planar(planes) => planes,
+            Picture::Native(frame) => {
+                let Encoder::VideoToolbox(enc) = &mut s.enc else {
+                    unreachable!("only a single hardware encoder accepts native frames");
+                };
+                let mut out = vec![0; HDR];
+                let res = match enc.encode_frame(
+                    frame.as_ref().unwrap(),
+                    job.ts,
+                    job.force_idr,
+                    &mut out,
+                ) {
+                    Ok(key) => (out.len() > HDR).then_some((key, out)),
+                    Err(e) => {
+                        log::error!("{e}");
+                        None
+                    }
+                };
+                if done.send((i, res)).is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
         let suv = buf.stride_uv();
         let planes = Planes {
             y: &buf.y[s.y * buf.width..],
@@ -1093,14 +1167,14 @@ fn stripe_worker(
         // x264 wants X264_MBINFO_CONSTANT (1) on unchanged macroblocks of this stripe.
         let mut info = job.mb_dirty.as_ref().map(|d| {
             let rows = s.h.div_ceil(16);
-            let start = (s.y / 16) * job.mb_cols;
-            d[start..start + rows * job.mb_cols]
+            let start = (s.y / 16) * mb_cols;
+            d[start..start + rows * mb_cols]
                 .iter()
                 .map(|&x| (x == 0) as u8)
                 .collect::<Vec<u8>>()
         });
         // Changed macroblocks in this stripe (all of them without a damage map).
-        let stripe_mbs = s.h.div_ceil(16) * job.mb_cols;
+        let stripe_mbs = s.h.div_ceil(16) * mb_cols;
         let changed = info
             .as_ref()
             .map_or(stripe_mbs, |m| m.iter().filter(|&&c| c == 0).count());
@@ -1173,10 +1247,21 @@ fn stripe_worker(
     }
 }
 
+/// The request was consumed before dispatch. If the encoder dropped the IDR,
+/// even a completely still desktop must get another chance to start the viewer.
+fn retry_keyframe(hub: &Hub) {
+    for client in hub.video_clients() {
+        if !client.started.load(Ordering::Relaxed) {
+            client.needs_keyframe.store(true, Ordering::Relaxed);
+        }
+    }
+    hub.wake();
+}
+
 fn encode_loop(
     stripes_in: Vec<Stripe>,
     rx: mpsc::Receiver<Job>,
-    ret: mpsc::Sender<(usize, Box<I420>)>,
+    ret: mpsc::Sender<(usize, Box<Picture>)>,
     hub: Arc<Hub>,
     crf: f32,
     po_crf: f32,
@@ -1215,7 +1300,7 @@ fn encode_loop(
             })
             .collect();
         if !selected.iter().any(|&x| x) {
-            let _ = ret.send((job.idx, job.buf));
+            job.buf.recycle(job.idx, &ret);
             continue;
         }
         let target = hub.target_kbps.load(Ordering::Relaxed);
@@ -1225,7 +1310,7 @@ fn encode_loop(
         let share = ((target as u64 * 2) / n as u64).max(target as u64 / n as u64 + 1) as u32;
         let ts = job.captured_at.duration_since(epoch).as_millis() as i64;
         // Persistent per-stripe workers keep each encoder's state warm in one core's cache.
-        let buf_ptr = SendPtr(&*job.buf as *const I420);
+        let buf_ptr = SendPtr(&*job.buf as *const Picture);
         let mut pending = 0;
         for (i, &on) in selected.iter().enumerate() {
             if on {
@@ -1242,7 +1327,6 @@ fn encode_loop(
                     crf: want_crf,
                     cap,
                     mb_dirty: job.mb_dirty.clone(),
-                    mb_cols: job.buf.width.div_ceil(16),
                 });
                 pending += 1;
             }
@@ -1253,7 +1337,7 @@ fn encode_loop(
                 results[i] = r;
             }
         }
-        let _ = ret.send((job.idx, job.buf));
+        job.buf.recycle(job.idx, &ret);
         for (y, h, touched) in stripes.iter_mut() {
             if job.paintover_final {
                 *touched = false;
@@ -1270,11 +1354,14 @@ fn encode_loop(
             .enumerate()
             .filter_map(|(i, r)| r.map(|(k, o)| (i, k, o)))
             .collect();
+        let all_key = parts.len() == n && parts.iter().all(|p| p.1);
+        if job.force_idr && !all_key {
+            retry_keyframe(&hub);
+        }
         if parts.is_empty() {
             continue;
         }
         let enc_us = t0.elapsed().as_micros() as u64;
-        let all_key = parts.len() == n && parts.iter().all(|p| p.1);
         let total: usize = parts.iter().map(|p| p.2.len()).sum();
         hub.stats.encode_us.fetch_add(enc_us, Ordering::Relaxed);
         hub.stats.encoded.fetch_add(1, Ordering::Relaxed);
@@ -1411,6 +1498,23 @@ fn marker_age(ms: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_idr_rearms_only_waiting_viewers() {
+        let hub = Hub::new();
+        let viewer = || hub.add_client(tokio::sync::mpsc::unbounded_channel().0);
+        let (waiting, started, paused) = (viewer(), viewer(), viewer());
+        for c in [&waiting, &started, &paused] {
+            c.needs_keyframe.store(false, Ordering::Relaxed);
+        }
+        waiting.video.store(true, Ordering::Relaxed);
+        started.video.store(true, Ordering::Relaxed);
+        started.started.store(true, Ordering::Relaxed);
+        retry_keyframe(&hub);
+        assert!(waiting.needs_keyframe.load(Ordering::Relaxed));
+        assert!(!started.needs_keyframe.load(Ordering::Relaxed));
+        assert!(!paused.needs_keyframe.load(Ordering::Relaxed));
+    }
 
     const W: usize = 1280;
     const H: usize = 768;
