@@ -584,7 +584,7 @@ impl Retry {
 
     fn remaining(&self, now: Instant) -> Option<i32> {
         let d = self.deadline?.checked_duration_since(now)?;
-        (!d.is_zero()).then(|| d.as_micros().div_ceil(1000) as i32)
+        (!d.is_zero()).then(|| d.as_nanos().div_ceil(1_000_000) as i32)
     }
 
     fn reclaim(
@@ -595,11 +595,8 @@ impl Retry {
     ) {
         pool[i] = Some(buf);
         match keyframe {
-            Some(true) => *self = Self::default(),
-            Some(false) => {
-                self.fail(Instant::now());
-                retry_keyframe(hub);
-            }
+            Some(false) if retry_keyframe(hub) => self.fail(Instant::now()),
+            Some(_) => *self = Self::default(),
             None => {}
         }
     }
@@ -1226,29 +1223,44 @@ fn stripe_worker(
                 s.applied_kbps = job.cap;
             }
         }
+        let mut out = Vec::with_capacity(64 << 10);
+        out.resize(HDR, 0);
+        let log_encode = |start: Instant, bytes: usize| {
+            if debug {
+                log::info!(
+                    "stripe y{} encode {} us wall, thread cpu total {} us, {} bytes",
+                    s.y,
+                    start.elapsed().as_micros(),
+                    thread_cpu_us(),
+                    bytes
+                );
+            }
+        };
+        let finish = |result: Result<bool, String>, out: Vec<u8>| {
+            let res = match result {
+                Ok(key) => (out.len() > HDR).then_some((key, out)),
+                Err(e) => {
+                    log::error!("{e}");
+                    None
+                }
+            };
+            done.send((i, res)).is_ok()
+        };
         #[cfg(not(target_os = "macos"))]
         let Picture::Planar(buf) = buf;
         #[cfg(target_os = "macos")]
         let buf = match buf {
             Picture::Planar(planes) => planes,
             Picture::Native(frame) => {
-                let Encoder::VideoToolbox(enc) = &mut s.enc else {
-                    unreachable!("only a single hardware encoder accepts native frames");
-                };
-                let mut out = vec![0; HDR];
-                let res = match enc.encode_frame(
-                    frame.as_ref().unwrap(),
-                    job.ts,
-                    job.force_idr,
-                    &mut out,
-                ) {
-                    Ok(key) => (out.len() > HDR).then_some((key, out)),
-                    Err(e) => {
-                        log::error!("{e}");
-                        None
+                let te = Instant::now();
+                let result = match (&mut s.enc, frame) {
+                    (Encoder::VideoToolbox(enc), Some(frame)) => {
+                        enc.encode_frame(frame, job.ts, job.force_idr, &mut out)
                     }
+                    _ => Err("missing native frame or VideoToolbox encoder".into()),
                 };
-                if done.send((i, res)).is_err() {
+                log_encode(te, out.len());
+                if !finish(result, out) {
                     return;
                 }
                 continue;
@@ -1262,8 +1274,6 @@ fn stripe_worker(
             stride_y: buf.width,
             stride_uv: suv,
         };
-        let mut out = Vec::with_capacity(64 << 10);
-        out.resize(HDR, 0);
         // x264 wants X264_MBINFO_CONSTANT (1) on unchanged macroblocks of this stripe.
         let mut info = job.mb_dirty.as_ref().map(|d| {
             let rows = s.h.div_ceil(16);
@@ -1287,16 +1297,7 @@ fn stripe_worker(
             info.as_deref_mut(),
             &mut out,
         );
-        if debug {
-            let cpu_now = thread_cpu_us();
-            log::info!(
-                "stripe y{} encode {} us wall, thread cpu total {} us, {} bytes",
-                s.y,
-                te.elapsed().as_micros(),
-                cpu_now,
-                out.len()
-            );
-        }
+        log_encode(te, out.len());
         if s.max_threads > 1 {
             if let Some(t) = gov.want(
                 te.elapsed().as_secs_f64() * 1000.0,
@@ -1325,23 +1326,17 @@ fn stripe_worker(
                 }
             }
         }
-        let res = match r {
-            Ok(e) => {
-                let size = is_motion.then(|| MotionSize {
-                    bits: (out.len() - HDR) * 8,
-                    changed,
-                    mbs: stripe_mbs,
-                    crf: job.crf,
-                });
-                motion.note(&e, crf, size);
-                (out.len() > HDR).then_some((e.keyframe, out))
-            }
-            Err(e) => {
-                log::error!("{e}");
-                None
-            }
-        };
-        if done.send((i, res)).is_err() {
+        let result = r.map(|e| {
+            let size = is_motion.then(|| MotionSize {
+                bits: (out.len() - HDR) * 8,
+                changed,
+                mbs: stripe_mbs,
+                crf: job.crf,
+            });
+            motion.note(&e, crf, size);
+            e.keyframe
+        });
+        if !finish(result, out) {
             return;
         }
     }
@@ -1349,12 +1344,15 @@ fn stripe_worker(
 
 /// The request was consumed before dispatch. If the encoder dropped the IDR,
 /// even a completely still desktop must get another chance to start the viewer.
-fn retry_keyframe(hub: &Hub) {
+fn retry_keyframe(hub: &Hub) -> bool {
+    let mut waiting = false;
     for client in hub.video_clients() {
         if !client.started.load(Ordering::Relaxed) {
             client.needs_keyframe.store(true, Ordering::Relaxed);
+            waiting = true;
         }
     }
+    waiting
 }
 
 fn encode_loop(
@@ -1610,6 +1608,7 @@ mod tests {
             retry.fail(now);
             assert_eq!(retry.remaining(now), (ms > 0).then_some(ms));
             now += Duration::from_millis(ms as u64);
+            assert_eq!(retry.remaining(now - Duration::from_nanos(1)), Some(1));
             assert_eq!(retry.remaining(now), None);
         }
         let slot = |result| (0, Box::new(Picture::Planar(I420::new(16, 16))), result);
@@ -1641,6 +1640,12 @@ mod tests {
         assert!(waiting.needs_keyframe.load(Ordering::Relaxed));
         assert!(!started.needs_keyframe.load(Ordering::Relaxed));
         assert!(!paused.needs_keyframe.load(Ordering::Relaxed));
+
+        waiting.video.store(false, Ordering::Relaxed);
+        pool[1].take().unwrap().recycle(1, &tx, Some(false));
+        retry.reclaim(rx.try_recv().unwrap(), &mut pool, &hub);
+        assert_eq!(retry.failures, 0);
+        assert!(retry.deadline.is_none());
     }
 
     const W: usize = 1280;
