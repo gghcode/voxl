@@ -26,7 +26,7 @@ pub struct Band {
     pub y1: u32,
 }
 
-/// One retain on an immutable ScreenCaptureKit surface. The encoder may outlive
+/// One retain on an immutable NV12 surface. The encoder may outlive
 /// the capture that supplied it, including across a display change.
 pub(crate) struct Frame {
     pub(super) pb: CVPixelBufferRef,
@@ -69,6 +69,12 @@ pub(super) struct ReadLock<'a>(&'a Frame);
 impl Drop for ReadLock<'_> {
     fn drop(&mut self) {
         unsafe { CVPixelBufferUnlockBaseAddress(self.0.pb, kCVPixelBufferLock_ReadOnly) };
+    }
+}
+
+impl Clone for Frame {
+    fn clone(&self) -> Self {
+        unsafe { Self::retain(self.pb) }
     }
 }
 
@@ -342,11 +348,10 @@ impl Capturer {
         Ok(())
     }
 
-    /// Keep the latest frame available for keyframes and paint-overs on a still screen.
-    pub fn native_frame(&self) -> Option<Frame> {
-        self.current
-            .as_ref()
-            .map(|f| unsafe { Frame::retain(f.pb) })
+    /// Even a sample with no dirty rectangles can replace an unusable
+    /// surface on a keyframe retry, without waiting for another grab.
+    pub fn latest_frame(&self) -> Option<&Frame> {
+        self.next.as_ref().or(self.current.as_ref())
     }
 
     /// Retry the entire image after a failed read, including on a still desktop.

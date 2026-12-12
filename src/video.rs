@@ -577,12 +577,7 @@ struct Retry {
 
 impl Retry {
     fn fail(&mut self, now: Instant) {
-        let ms = match self.failures {
-            0 => 0,
-            1 => 100,
-            2 => 500,
-            _ => 1000,
-        };
+        let ms = [0, 100, 500, 1000][self.failures.min(3) as usize];
         self.failures = self.failures.saturating_add(1);
         self.deadline = Some(now + Duration::from_millis(ms));
     }
@@ -699,7 +694,18 @@ fn capture_loop(
                 hub.target_kbps.store(rc.target as u32, Ordering::Relaxed);
             }
             had_clients = false;
+            #[cfg(target_os = "macos")]
+            {
+                read_retry = Retry::default();
+            }
             wait_any(&[cap.fd(), hub.waker.waitable()], 500);
+            continue;
+        }
+        // The first sample may arrive after the viewer. Wait before consuming
+        // damage or treating a missing sample as a failed pixel read.
+        #[cfg(target_os = "macos")]
+        if cap.latest_frame().is_none() {
+            wait_any(&[cap.fd(), hub.waker.waitable()], 50);
             continue;
         }
         rc.update(&hub, &clients);
@@ -708,26 +714,29 @@ fn capture_loop(
             wait_any(&[hub.waker.waitable()], ms);
             continue;
         }
+        let mut idle_limit = i32::MAX;
         let mut want_key = clients
             .iter()
             .any(|c| c.needs_keyframe.load(Ordering::Relaxed));
-        if want_key {
+        if !had_clients {
+            had_clients = true;
+            idr_retry = Retry::default();
+            // Our shm copy may be stale: re-grab everything once.
+            cap.grab(cap.full())?;
+            pending = [Some(cap.full()), Some(cap.full())];
+            cap.damaged = true;
+            full_next = true;
+        } else if want_key {
             if let Some(ms) = idr_retry.remaining(Instant::now()) {
                 if !clients.iter().any(|c| c.started.load(Ordering::Relaxed)) {
                     wait_any(&[hub.waker.waitable()], ms);
                     continue;
                 }
                 // Keep delivering motion to viewers that already have a reference.
+                // A long paint-over delay must not postpone the next IDR.
+                idle_limit = ms;
                 want_key = false;
             }
-        }
-        if !had_clients {
-            had_clients = true;
-            // Our shm copy may be stale: re-grab everything once.
-            cap.grab(cap.full())?;
-            pending = [Some(cap.full()), Some(cap.full())];
-            cap.damaged = true;
-            full_next = true;
         }
         let paintover_due = paintover_left > 0
             && last_motion.elapsed() >= Duration::from_millis(cfg.paintover_delay_ms);
@@ -739,7 +748,7 @@ fn capture_loop(
                     .saturating_sub(last_motion.elapsed().as_millis() as u64) as i32
                     + 1
             };
-            wait_any(&[cap.fd(), hub.waker.waitable()], timeout);
+            wait_any(&[cap.fd(), hub.waker.waitable()], timeout.min(idle_limit));
             continue;
         }
         let since = last_capture.elapsed();
@@ -853,7 +862,6 @@ fn capture_loop(
                             // Damage was consumed above. Both alternating buffers
                             // must catch up before either is sent again.
                             pool[idx] = Some(buf);
-                            pending = [Some(cap.full()), Some(cap.full())];
                             full_next = true;
                             cap.invalidate();
                             read_retry.fail(Instant::now());
@@ -864,15 +872,7 @@ fn capture_loop(
                 }
             }
             #[cfg(target_os = "macos")]
-            Picture::Native(frame) => {
-                *frame = cap.native_frame();
-                if frame.is_none() {
-                    // The first sample can arrive after the first viewer.
-                    pool[idx] = Some(buf);
-                    wait_any(&[cap.fd(), hub.waker.waitable()], 50);
-                    continue;
-                }
-            }
+            Picture::Native(frame) => *frame = cap.latest_frame().cloned(),
         }
         let t2 = Instant::now();
         hub.stats

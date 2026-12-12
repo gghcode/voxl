@@ -14,6 +14,7 @@
 //! becomes the average bitrate.
 //! x264's macroblock hints have no VideoToolbox equivalent; the whole stripe is encoded.
 
+use super::capture::Frame;
 use super::ffi::*;
 use crate::encoder::{EncoderConfig, Planes};
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
@@ -304,31 +305,19 @@ impl Encoder {
         force_idr: bool,
         out: &mut Vec<u8>,
     ) -> Result<bool, String> {
-        let pb = self.nv12(p)?;
-        let result = self.encode_buffer(pb, ts_ms, force_idr, out);
-        unsafe { CVPixelBufferRelease(pb) };
-        result
+        self.encode_frame(&self.nv12(p)?, ts_ms, force_idr, out)
     }
 
     pub fn encode_frame(
         &mut self,
-        frame: &super::capture::Frame,
+        frame: &Frame,
         ts_ms: i64,
         force_idr: bool,
         out: &mut Vec<u8>,
     ) -> Result<bool, String> {
         frame.validate(self.width, self.height)?;
-        self.encode_buffer(frame.pb, ts_ms, force_idr, out)
-    }
-
-    // Borrow the image. VideoToolbox retains it for any asynchronous work.
-    fn encode_buffer(
-        &mut self,
-        pb: CVPixelBufferRef,
-        ts_ms: i64,
-        force_idr: bool,
-        out: &mut Vec<u8>,
-    ) -> Result<bool, String> {
+        // VideoToolbox retains the buffer for any asynchronous work.
+        let pb = frame.pb;
         // Strictly increasing pts even if the wall clock stalls.
         self.pts = ts_ms.max(self.pts + 1);
         let pts = CMTime {
@@ -393,7 +382,7 @@ impl Encoder {
     }
 
     /// The picture as an NV12 pixel buffer from the session's pool (retained).
-    fn nv12(&self, p: &Planes) -> Result<CVPixelBufferRef, String> {
+    fn nv12(&self, p: &Planes) -> Result<Frame, String> {
         let pool = unsafe { VTCompressionSessionGetPixelBufferPool(self.session) };
         if pool.is_null() {
             return Err("VideoToolbox has no pixel buffer pool".into());
@@ -403,11 +392,11 @@ impl Encoder {
         if status != 0 || pb.is_null() {
             return Err(format!("no pixel buffer for VideoToolbox ({status})"));
         }
+        let frame = Frame { pb };
         let (w, h) = (self.width, self.height);
         unsafe {
             let status = CVPixelBufferLockBaseAddress(pb, 0);
             if status != 0 {
-                CVPixelBufferRelease(pb);
                 return Err(format!("couldn't lock VideoToolbox buffer ({status})"));
             }
             let y = CVPixelBufferGetBaseAddressOfPlane(pb, 0) as *mut u8;
@@ -432,7 +421,7 @@ impl Encoder {
             }
             CVPixelBufferUnlockBaseAddress(pb, 0);
         }
-        Ok(pb)
+        Ok(frame)
     }
 }
 
@@ -686,9 +675,9 @@ mod tests {
             let key = if f % 2 == 0 {
                 enc.encode(&planes, ts, want_key, &mut out).unwrap()
             } else {
-                let pb = enc.nv12(&planes).unwrap();
-                let frame = unsafe { crate::capture::Frame::retain(pb) };
-                unsafe { CVPixelBufferRelease(pb) };
+                let producer = enc.nv12(&planes).unwrap();
+                let frame = producer.clone();
+                drop(producer);
                 if f == 1 {
                     assert!(frame.read(w + 2, h).is_err());
                     drop(frame.read(w, h).unwrap());
