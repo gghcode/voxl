@@ -711,6 +711,11 @@ fn capture_loop(
             wait_any(&[hub.waker.waitable()], ms);
             continue;
         }
+        // A waiting viewer may leave during backoff while others keep watching.
+        if idr_retry.deadline.is_some() && clients.iter().all(|c| c.started.load(Ordering::Relaxed))
+        {
+            idr_retry = Retry::default();
+        }
         let mut idle_limit = i32::MAX;
         let mut want_key = clients
             .iter()
