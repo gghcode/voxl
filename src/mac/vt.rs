@@ -317,17 +317,8 @@ impl Encoder {
         force_idr: bool,
         out: &mut Vec<u8>,
     ) -> Result<bool, String> {
-        let pb = frame.pb;
-        unsafe {
-            if CVPixelBufferGetPixelFormatType(pb)
-                != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-                || CVPixelBufferGetWidth(pb) != self.width
-                || CVPixelBufferGetHeight(pb) != self.height
-            {
-                return Err("unexpected ScreenCaptureKit frame format or dimensions".into());
-            }
-        }
-        self.encode_buffer(pb, ts_ms, force_idr, out)
+        frame.validate(self.width, self.height)?;
+        self.encode_buffer(frame.pb, ts_ms, force_idr, out)
     }
 
     // Borrow the image. VideoToolbox retains it for any asynchronous work.
@@ -698,6 +689,11 @@ mod tests {
                 let pb = enc.nv12(&planes).unwrap();
                 let frame = unsafe { crate::capture::Frame::retain(pb) };
                 unsafe { CVPixelBufferRelease(pb) };
+                if f == 1 {
+                    assert!(frame.read(w + 2, h).is_err());
+                    drop(frame.read(w, h).unwrap());
+                    drop(frame.read(w, h).unwrap());
+                }
                 enc.encode_frame(&frame, ts, want_key, &mut out).unwrap()
             };
             let types = nal_types(&out);

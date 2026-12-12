@@ -41,14 +41,23 @@ enum Picture {
     Native(Option<crate::capture::Frame>),
 }
 
+// Return the result of a forced keyframe along with its slot. The capture
+// thread can defer a retry without sleeping in the encoder or holding a frame.
+type Returned = (usize, Box<Picture>, Option<bool>);
+
 impl Picture {
-    fn recycle(mut self: Box<Self>, idx: usize, ret: &mpsc::Sender<(usize, Box<Self>)>) {
+    fn recycle(
+        mut self: Box<Self>,
+        idx: usize,
+        ret: &mpsc::Sender<Returned>,
+        keyframe: Option<bool>,
+    ) {
         match &mut *self {
             Self::Planar(_) => {}
             #[cfg(target_os = "macos")]
             Self::Native(frame) => *frame = None,
         }
-        let _ = ret.send((idx, self));
+        let _ = ret.send((idx, self, keyframe));
     }
 }
 
@@ -81,7 +90,7 @@ fn union(a: Option<Band>, b: Band) -> Band {
 struct Pipeline {
     cap: Capturer,
     job_tx: mpsc::SyncSender<Job>,
-    ret_rx: mpsc::Receiver<(usize, Box<Picture>)>,
+    ret_rx: mpsc::Receiver<Returned>,
     encode: std::thread::JoinHandle<()>,
 }
 
@@ -207,7 +216,7 @@ fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
     );
 
     let (job_tx, job_rx) = mpsc::sync_channel::<Job>(1);
-    let (ret_tx, ret_rx) = mpsc::channel::<(usize, Box<Picture>)>();
+    let (ret_tx, ret_rx) = mpsc::channel::<Returned>();
     let layout = stripe_layout(h, cfg.stripes);
     let mut stripes = Vec::new();
     for &(y, sh) in &layout {
@@ -558,12 +567,55 @@ fn note_changes(cap: &mut Capturer, hub: &Hub) {
     }
 }
 
+/// First retry is immediate. Keep subsequent attempts independent of the
+/// frame rate, and keep servicing screenshots and display changes while waiting.
+#[derive(Default)]
+struct Retry {
+    failures: u32,
+    deadline: Option<Instant>,
+}
+
+impl Retry {
+    fn fail(&mut self, now: Instant) {
+        let ms = match self.failures {
+            0 => 0,
+            1 => 100,
+            2 => 500,
+            _ => 1000,
+        };
+        self.failures = self.failures.saturating_add(1);
+        self.deadline = Some(now + Duration::from_millis(ms));
+    }
+
+    fn remaining(&self, now: Instant) -> Option<i32> {
+        let d = self.deadline?.checked_duration_since(now)?;
+        (!d.is_zero()).then(|| d.as_micros().div_ceil(1000) as i32)
+    }
+
+    fn reclaim(
+        &mut self,
+        (i, buf, keyframe): Returned,
+        pool: &mut [Option<Box<Picture>>; 2],
+        hub: &Hub,
+    ) {
+        pool[i] = Some(buf);
+        match keyframe {
+            Some(true) => *self = Self::default(),
+            Some(false) => {
+                self.fail(Instant::now());
+                retry_keyframe(hub);
+            }
+            None => {}
+        }
+    }
+}
+
 fn capture_loop(
     cap: &mut Capturer,
     cfg: VideoConfig,
     hub: Arc<Hub>,
     job_tx: mpsc::SyncSender<Job>,
-    ret_rx: mpsc::Receiver<(usize, Box<Picture>)>,
+    ret_rx: mpsc::Receiver<Returned>,
 ) -> Result<(), String> {
     let (w, h) = (cap.width as usize, cap.height as usize);
     let slot = || {
@@ -574,6 +626,9 @@ fn capture_loop(
         Some(Box::new(Picture::Planar(I420::new(w, h))))
     };
     let mut pool = [slot(), slot()];
+    let mut idr_retry = Retry::default();
+    #[cfg(target_os = "macos")]
+    let mut read_retry = Retry::default();
     let mut pending: [Option<Band>; 2] = [Some(cap.full()), Some(cap.full())];
     let mut next_idx = 0usize;
     let interval = Duration::from_secs_f64(1.0 / cfg.fps as f64);
@@ -611,20 +666,31 @@ fn capture_loop(
             // are copied here (the framebuffer is live); the PNG is made off this thread.
             // The capturer takes the damage for exactly these pixels with them, so the
             // screenshot's seq covers what it shows and nothing drawn after it.
-            let bgrx = cap.snapshot()?;
-            note_changes(cap, &hub);
-            let shot = Arc::new(crate::record::Snapshot {
-                width: w,
-                height: h,
-                bgrx,
-                seq: hub.activity.seq(),
-            });
-            for tx in snaps {
-                let _ = tx.send(shot.clone());
+            match cap.snapshot() {
+                Ok(bgrx) => {
+                    note_changes(cap, &hub);
+                    let shot = Arc::new(crate::record::Snapshot {
+                        width: w,
+                        height: h,
+                        bgrx,
+                        seq: hub.activity.seq(),
+                    });
+                    for tx in snaps {
+                        let _ = tx.send(shot.clone());
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                Err(e) => {
+                    // Dropping the senders returns 503 to these requests only.
+                    log::warn!("screenshot failed: {e}");
+                    drop(snaps);
+                }
+                #[cfg(not(target_os = "macos"))]
+                Err(e) => return Err(e),
             }
         }
-        while let Ok((i, b)) = ret_rx.try_recv() {
-            pool[i] = Some(b);
+        while let Ok(slot) = ret_rx.try_recv() {
+            idr_retry.reclaim(slot, &mut pool, &hub);
         }
         let clients = hub.video_clients();
         if clients.is_empty() {
@@ -637,9 +703,24 @@ fn capture_loop(
             continue;
         }
         rc.update(&hub, &clients);
-        let want_key = clients
+        #[cfg(target_os = "macos")]
+        if let Some(ms) = read_retry.remaining(Instant::now()) {
+            wait_any(&[hub.waker.waitable()], ms);
+            continue;
+        }
+        let mut want_key = clients
             .iter()
             .any(|c| c.needs_keyframe.load(Ordering::Relaxed));
+        if want_key {
+            if let Some(ms) = idr_retry.remaining(Instant::now()) {
+                if !clients.iter().any(|c| c.started.load(Ordering::Relaxed)) {
+                    wait_any(&[hub.waker.waitable()], ms);
+                    continue;
+                }
+                // Keep delivering motion to viewers that already have a reference.
+                want_key = false;
+            }
+        }
         if !had_clients {
             had_clients = true;
             // Our shm copy may be stale: re-grab everything once.
@@ -687,11 +768,12 @@ fn capture_loop(
         }
         // Need a free buffer (the encoder may still hold the other).
         if pool[next_idx].is_none() {
-            match ret_rx.recv_timeout(Duration::from_millis(50)) {
-                Ok((i, b)) => pool[i] = Some(b),
-                Err(_) => continue,
-            }
-            if pool[next_idx].is_none() {
+            let Ok(slot) = ret_rx.recv_timeout(Duration::from_millis(50)) else {
+                continue;
+            };
+            let retry = slot.2 == Some(false);
+            idr_retry.reclaim(slot, &mut pool, &hub);
+            if retry || pool[next_idx].is_none() {
                 continue;
             }
         }
@@ -760,7 +842,25 @@ fn capture_loop(
         match &mut *buf {
             Picture::Planar(planes) => {
                 if let Some(t) = todo {
+                    #[cfg(not(target_os = "macos"))]
                     cap.convert(planes, t.y0 as usize, t.y1 as usize, cfg.convert_threads);
+                    #[cfg(target_os = "macos")]
+                    {
+                        if let Err(e) =
+                            cap.convert(planes, t.y0 as usize, t.y1 as usize, cfg.convert_threads)
+                        {
+                            log::warn!("frame conversion failed: {e}");
+                            // Damage was consumed above. Both alternating buffers
+                            // must catch up before either is sent again.
+                            pool[idx] = Some(buf);
+                            pending = [Some(cap.full()), Some(cap.full())];
+                            full_next = true;
+                            cap.invalidate();
+                            read_retry.fail(Instant::now());
+                            continue;
+                        }
+                        read_retry = Retry::default();
+                    }
                 }
             }
             #[cfg(target_os = "macos")]
@@ -1255,13 +1355,12 @@ fn retry_keyframe(hub: &Hub) {
             client.needs_keyframe.store(true, Ordering::Relaxed);
         }
     }
-    hub.wake();
 }
 
 fn encode_loop(
     stripes_in: Vec<Stripe>,
     rx: mpsc::Receiver<Job>,
-    ret: mpsc::Sender<(usize, Box<Picture>)>,
+    ret: mpsc::Sender<Returned>,
     hub: Arc<Hub>,
     crf: f32,
     po_crf: f32,
@@ -1300,7 +1399,7 @@ fn encode_loop(
             })
             .collect();
         if !selected.iter().any(|&x| x) {
-            job.buf.recycle(job.idx, &ret);
+            job.buf.recycle(job.idx, &ret, None);
             continue;
         }
         let target = hub.target_kbps.load(Ordering::Relaxed);
@@ -1337,7 +1436,7 @@ fn encode_loop(
                 results[i] = r;
             }
         }
-        job.buf.recycle(job.idx, &ret);
+
         for (y, h, touched) in stripes.iter_mut() {
             if job.paintover_final {
                 *touched = false;
@@ -1355,8 +1454,10 @@ fn encode_loop(
             .filter_map(|(i, r)| r.map(|(k, o)| (i, k, o)))
             .collect();
         let all_key = parts.len() == n && parts.iter().all(|p| p.1);
+        job.buf
+            .recycle(job.idx, &ret, job.force_idr.then_some(all_key));
         if job.force_idr && !all_key {
-            retry_keyframe(&hub);
+            hub.wake();
         }
         if parts.is_empty() {
             continue;
@@ -1500,6 +1601,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retries_back_off_and_a_success_resets_the_delay() {
+        let hub = Hub::new();
+        let mut retry = Retry::default();
+        let mut pool = [None, None];
+        let mut now = Instant::now();
+        for ms in [0, 100, 500, 1000, 1000] {
+            retry.fail(now);
+            assert_eq!(retry.remaining(now), (ms > 0).then_some(ms));
+            now += Duration::from_millis(ms as u64);
+            assert_eq!(retry.remaining(now), None);
+        }
+        let slot = |result| (0, Box::new(Picture::Planar(I420::new(16, 16))), result);
+        retry.reclaim(slot(None), &mut pool, &hub);
+        assert_eq!(retry.failures, 5);
+        retry.reclaim(slot(Some(true)), &mut pool, &hub);
+        retry.fail(now);
+        assert_eq!(retry.remaining(now), None);
+    }
+
+    #[test]
     fn dropped_idr_rearms_only_waiting_viewers() {
         let hub = Hub::new();
         let viewer = || hub.add_client(tokio::sync::mpsc::unbounded_channel().0);
@@ -1510,7 +1631,13 @@ mod tests {
         waiting.video.store(true, Ordering::Relaxed);
         started.video.store(true, Ordering::Relaxed);
         started.started.store(true, Ordering::Relaxed);
-        retry_keyframe(&hub);
+        let (tx, rx) = mpsc::channel();
+        let mut pool = [None, None];
+        Box::new(Picture::Planar(I420::new(16, 16))).recycle(1, &tx, Some(false));
+        let mut retry = Retry::default();
+        retry.reclaim(rx.try_recv().unwrap(), &mut pool, &hub);
+        assert!(pool[1].is_some());
+        assert_eq!(retry.failures, 1);
         assert!(waiting.needs_keyframe.load(Ordering::Relaxed));
         assert!(!started.needs_keyframe.load(Ordering::Relaxed));
         assert!(!paused.needs_keyframe.load(Ordering::Relaxed));
